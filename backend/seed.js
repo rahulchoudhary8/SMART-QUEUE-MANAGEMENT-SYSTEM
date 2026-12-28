@@ -2,7 +2,7 @@ require('dotenv').config();
 const mongoose = require('mongoose');
 const bcrypt = require('bcryptjs');
 
-const MONGO = process.env.MONGO_URI || 'mongodb://127.0.0.1:27017/hqs_db';
+const MONGO = process.env.MONGO_URI || process.env.MONGODB_URI || 'mongodb://127.0.0.1:27017/hqs_db';
 
 const HospitalSchema = new mongoose.Schema({ name: String, address: String, phone: String });
 const DepartmentSchema = new mongoose.Schema({

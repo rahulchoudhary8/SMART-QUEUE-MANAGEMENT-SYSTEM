@@ -1,7 +1,7 @@
 import React, { useState, useRef, useEffect } from 'react';
 import axios from 'axios';
 
-const api = import.meta.env.VITE_API_BASE || 'http://localhost:5000';
+import { API_BASE as api } from '../config';
 
 // Conversation steps
 const STEPS = {

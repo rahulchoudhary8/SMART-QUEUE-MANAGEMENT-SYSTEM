@@ -4,7 +4,7 @@ import { QRCodeSVG } from 'qrcode.react';
 import Toast from '../components/Toast';
 import ChatBot from '../components/ChatBot';
 
-const api = import.meta.env.VITE_API_BASE || 'http://localhost:5000';
+import { API_BASE as api } from '../config';
 
 export default function Patient() {
   const [hospitals, setHospitals]   = useState([]);

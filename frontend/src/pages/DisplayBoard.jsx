@@ -3,7 +3,7 @@ import axios from 'axios';
 import { io } from 'socket.io-client';
 import { useParams } from 'react-router-dom';
 
-const api = import.meta.env.VITE_API_BASE || 'http://localhost:5000';
+import { API_BASE as api } from '../config';
 
 export default function DisplayBoard() {
   const { deptId: paramDeptId } = useParams();
@@ -43,7 +43,7 @@ export default function DisplayBoard() {
   useEffect(() => {
     if (!deptId) return;
     fetchDisplay();
-    const sock = io(api);
+    const sock = io(api || undefined, { transports: ['websocket'] });
     sock.emit('join-dept', deptId);
     sock.on('call-token', ({ tokenNumber, counter }) => {
       setActive({ tokenNumber, counter });

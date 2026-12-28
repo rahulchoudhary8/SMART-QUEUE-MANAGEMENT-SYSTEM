@@ -2,7 +2,7 @@ import React, { useState } from 'react';
 import axios from 'axios';
 import { useNavigate } from 'react-router-dom';
 
-const api = import.meta.env.VITE_API_BASE || 'http://localhost:5000';
+import { API_BASE as api } from '../config';
 
 export default function StaffLogin() {
   const [username, setUsername] = useState('');

@@ -17,9 +17,9 @@ const io = new Server(server, { cors: { origin: '*' } });
 app.use(cors());
 app.use(bodyParser.json());
 
-const MONGO  = process.env.MONGO_URI   || 'mongodb://127.0.0.1:27017/hqs_db';
+const MONGO  = process.env.MONGO_URI || process.env.MONGODB_URI || 'mongodb://127.0.0.1:27017/hqs_db';
 const SECRET = process.env.JWT_SECRET  || 'devsecret';
-const REDIS_URL = process.env.REDIS_URL || 'redis://127.0.0.1:6379';
+const REDIS_URL = process.env.REDIS_URL || '';
 
 // Twilio (optional — only active when valid env vars set)
 let twilioClient = null;
@@ -31,31 +31,74 @@ if (process.env.TWILIO_ACCOUNT_SID && process.env.TWILIO_AUTH_TOKEN) {
   }
 }
 
-mongoose.connect(MONGO, { useNewUrlParser: true, useUnifiedTopology: true })
-  .then(() => console.log('MongoDB connected'))
-  .catch(err => console.error('Mongo err', err));
-
-let redis;
-try {
-  redis = new Redis(REDIS_URL, {
-    enableOfflineQueue: false,
-    maxRetriesPerRequest: 1,
-    retryStrategy(times) {
-      if (times > 3) return null;
-      return Math.min(times * 500, 2000);
-    }
-  });
-  let redisWarned = false;
-  redis.on('error', e => {
-    if (!redisWarned) {
-      console.warn('Redis unavailable, falling back to Mongo counters:', e.message);
-      redisWarned = true;
-    }
-  });
-} catch (e) {
-  console.warn('Redis unavailable, fallback to Mongo counters');
-  redis = null;
+let mongoPromise = null;
+function connectMongo() {
+  if (mongoose.connection.readyState === 1) return Promise.resolve(mongoose);
+  if (!mongoPromise) {
+    mongoPromise = mongoose.connect(MONGO, { bufferCommands: false })
+      .then(conn => {
+        console.log('MongoDB connected');
+        return conn;
+      })
+      .catch(err => {
+        mongoPromise = null;
+        console.error('Mongo err', err.message);
+        throw err;
+      });
+  }
+  return mongoPromise;
 }
+
+if (!process.env.VERCEL) {
+  connectMongo().catch(() => {});
+}
+
+let redis = null;
+if (REDIS_URL) {
+  try {
+    redis = new Redis(REDIS_URL, {
+      enableOfflineQueue: false,
+      maxRetriesPerRequest: 1,
+      retryStrategy(times) {
+        if (times > 3) return null;
+        return Math.min(times * 500, 2000);
+      }
+    });
+    let redisWarned = false;
+    redis.on('error', e => {
+      if (!redisWarned) {
+        console.warn('Redis unavailable, falling back to Mongo counters:', e.message);
+        redisWarned = true;
+      }
+    });
+  } catch (e) {
+    console.warn('Redis unavailable, fallback to Mongo counters');
+    redis = null;
+  }
+}
+
+app.get('/api/health', async (req, res) => {
+  try {
+    await connectMongo();
+    res.json({
+      ok: true,
+      db: mongoose.connection.readyState === 1 ? 'connected' : 'disconnected',
+      redis: redis?.status === 'ready' ? 'connected' : 'fallback'
+    });
+  } catch (err) {
+    res.status(503).json({ ok: false, db: 'error', error: err.message });
+  }
+});
+
+app.use(async (req, res, next) => {
+  try {
+    await connectMongo();
+    next();
+  } catch (err) {
+    console.error('Mongo connect err:', err.message);
+    res.status(503).json({ error: 'Database unavailable' });
+  }
+});
 
 // ─── Schemas ────────────────────────────────────────────────────────────────
 
@@ -474,7 +517,7 @@ app.post('/api/dept/:dId/staff/call', authMiddleware, async (req, res) => {
       prev.servedAt = new Date();
       prev.serviceSeconds = serviceSeconds;
       await prev.save();
-      if (serviceSeconds) updateAvgService(deptId, serviceSeconds);
+      if (serviceSeconds) await updateAvgService(deptId, serviceSeconds);
     }
 
     // Sort: emergency first, then elderly, then normal, then by token number
@@ -518,7 +561,7 @@ app.post('/api/dept/:dId/staff/mark', authMiddleware, async (req, res) => {
     t.status = 'done';
     t.servedAt = new Date();
     t.serviceSeconds = serviceSeconds;
-    if (serviceSeconds) updateAvgService(req.params.dId, serviceSeconds);
+    if (serviceSeconds) await updateAvgService(req.params.dId, serviceSeconds);
   } else {
     t.status = 'skipped';
   }
@@ -546,4 +589,8 @@ io.on('connection', (socket) => {
 });
 
 const PORT = process.env.PORT || 5000;
-server.listen(PORT, () => console.log(`HQS server running on :${PORT}`));
+if (require.main === module) {
+  server.listen(PORT, () => console.log(`HQS server running on :${PORT}`));
+}
+
+module.exports = server;

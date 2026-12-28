@@ -5,7 +5,7 @@ import { useNavigate } from 'react-router-dom';
 import CallModal from '../components/CallModal';
 import Toast from '../components/Toast';
 
-const API = import.meta.env.VITE_API_BASE || 'http://localhost:5000';
+import { API_BASE as API } from '../config';
 
 function getStaff() {
   try { return JSON.parse(localStorage.getItem('hqs_staff') || 'null'); } catch { return null; }
@@ -115,7 +115,7 @@ export default function StaffDashboard() {
     fetchQueue(deptId);
 
     // Connect socket
-    const sock = io(API, { transports: ['websocket'], reconnectionAttempts: 5 });
+    const sock = io(API || undefined, { transports: ['websocket'], reconnectionAttempts: 5 });
     sockRef.current = sock;
 
     sock.on('connect', () => {

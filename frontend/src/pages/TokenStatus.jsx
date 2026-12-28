@@ -2,7 +2,7 @@ import React, { useState, useEffect, useRef } from 'react';
 import axios from 'axios';
 import { useSearchParams } from 'react-router-dom';
 
-const api = import.meta.env.VITE_API_BASE || 'http://localhost:5000';
+import { API_BASE as api } from '../config';
 
 const statusColors = {
   waiting: 'bg-amber-100 text-amber-700',

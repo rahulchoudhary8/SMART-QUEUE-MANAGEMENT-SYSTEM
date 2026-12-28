@@ -7,7 +7,7 @@ import Toast from '../components/Toast';
 
 ChartJS.register(ArcElement, Tooltip, Legend, CategoryScale, LinearScale, BarElement, Title);
 
-const api = import.meta.env.VITE_API_BASE || 'http://localhost:5000';
+import { API_BASE as api } from '../config';
 const authH = () => ({ Authorization: `Bearer ${localStorage.getItem('hqs_token')}` });
 function getStaff() { try { return JSON.parse(localStorage.getItem('hqs_staff') || 'null'); } catch { return null; } }
 
