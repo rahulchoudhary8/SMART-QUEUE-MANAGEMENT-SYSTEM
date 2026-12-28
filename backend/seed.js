@@ -2,6 +2,7 @@ require('dotenv').config();
 const mongoose = require('mongoose');
 const bcrypt = require('bcryptjs');
 
+const DB_NAME = 'hqs_db';
 const MONGO = process.env.MONGO_URI || process.env.MONGODB_URI || 'mongodb://127.0.0.1:27017/hqs_db';
 
 const HospitalSchema = new mongoose.Schema({ name: String, address: String, phone: String });
@@ -26,8 +27,8 @@ const Staff      = mongoose.model('Staff',      StaffSchema);
 
 async function hash(pw) { return bcrypt.hash(pw, 10); }
 
-mongoose.connect(MONGO).then(async () => {
-  console.log('Connected. Seeding...');
+mongoose.connect(MONGO, { dbName: DB_NAME, serverSelectionTimeoutMS: 10000 }).then(async () => {
+  console.log(`Connected to ${mongoose.connection.name}. Seeding...`);
 
   // Hospital
   let hospital = await Hospital.findOne({ name: 'City General Hospital' });

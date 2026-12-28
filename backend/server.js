@@ -10,16 +10,18 @@ const bcrypt = require('bcryptjs');
 const Redis = require('ioredis');
 const twilio = require('twilio');
 
+const IS_PROD = Boolean(process.env.VERCEL) || process.env.NODE_ENV === 'production';
+const DB_NAME = 'hqs_db';
+const MONGO_URI = process.env.MONGO_URI || process.env.MONGODB_URI || (IS_PROD ? '' : `mongodb://127.0.0.1:27017/${DB_NAME}`);
+const JWT_SECRET = process.env.JWT_SECRET || (IS_PROD ? '' : 'devsecret');
+const REDIS_URL = process.env.REDIS_URL || (IS_PROD ? '' : 'redis://127.0.0.1:6379');
+
 const app = express();
 const server = http.createServer(app);
 const io = new Server(server, { cors: { origin: '*' } });
 
 app.use(cors());
-app.use(bodyParser.json());
-
-const MONGO  = process.env.MONGO_URI || process.env.MONGODB_URI || 'mongodb://127.0.0.1:27017/hqs_db';
-const SECRET = process.env.JWT_SECRET  || 'devsecret';
-const REDIS_URL = process.env.REDIS_URL || '';
+app.use(bodyParser.json({ limit: '1mb' }));
 
 // Twilio (optional — only active when valid env vars set)
 let twilioClient = null;
@@ -31,41 +33,67 @@ if (process.env.TWILIO_ACCOUNT_SID && process.env.TWILIO_AUTH_TOKEN) {
   }
 }
 
-let mongoPromise = null;
+// ─── MongoDB Connection (cached for serverless reuse) ────────────────────────
+
+const mongoCache = globalThis.__hqsMongo || (globalThis.__hqsMongo = { promise: null });
+
 function connectMongo() {
-  if (mongoose.connection.readyState === 1) return Promise.resolve(mongoose);
-  if (!mongoPromise) {
-    mongoPromise = mongoose.connect(MONGO, { bufferCommands: false })
+  if (!MONGO_URI) {
+    return Promise.reject(new Error('MONGO_URI environment variable is not configured'));
+  }
+  if (mongoose.connection.readyState === 1) {
+    return Promise.resolve(mongoose);
+  }
+  if (!mongoCache.promise) {
+    mongoCache.promise = mongoose.connect(MONGO_URI, {
+      dbName: DB_NAME,
+      bufferCommands: false,
+      serverSelectionTimeoutMS: 8000,
+      connectTimeoutMS: 8000,
+      maxPoolSize: 10
+    })
       .then(conn => {
-        console.log('MongoDB connected');
+        console.log(`MongoDB connected (db=${conn.connection.name})`);
         return conn;
       })
       .catch(err => {
-        mongoPromise = null;
-        console.error('Mongo err', err.message);
+        mongoCache.promise = null;
+        console.error('MongoDB connection error:', err.message);
         throw err;
       });
   }
-  return mongoPromise;
+  return mongoCache.promise;
 }
 
 if (!process.env.VERCEL) {
   connectMongo().catch(() => {});
 }
 
+// ─── Redis / Memurai (optional, graceful fallback to MongoDB counters) ───────
+
 let redis = null;
+let redisEnabled = Boolean(REDIS_URL);
 if (REDIS_URL) {
   try {
     redis = new Redis(REDIS_URL, {
       enableOfflineQueue: false,
       maxRetriesPerRequest: 1,
+      connectTimeout: 2000,
       retryStrategy(times) {
-        if (times > 3) return null;
+        if (times > 3) {
+          redisEnabled = false;
+          return null;
+        }
         return Math.min(times * 500, 2000);
       }
     });
     let redisWarned = false;
+    redis.on('ready', () => {
+      redisEnabled = true;
+      console.log('Redis connected');
+    });
     redis.on('error', e => {
+      redisEnabled = false;
       if (!redisWarned) {
         console.warn('Redis unavailable, falling back to Mongo counters:', e.message);
         redisWarned = true;
@@ -74,64 +102,77 @@ if (REDIS_URL) {
   } catch (e) {
     console.warn('Redis unavailable, fallback to Mongo counters');
     redis = null;
+    redisEnabled = false;
   }
 }
+
+function isRedisReady() {
+  return Boolean(redis && redisEnabled && redis.status === 'ready');
+}
+
+// ─── Health Check (never exposes secrets or stack traces) ────────────────────
 
 app.get('/api/health', async (req, res) => {
   try {
     await connectMongo();
-    res.json({
+    return res.json({
       ok: true,
       db: mongoose.connection.readyState === 1 ? 'connected' : 'disconnected',
-      redis: redis?.status === 'ready' ? 'connected' : 'fallback'
+      dbName: mongoose.connection.name,
+      redis: isRedisReady() ? 'connected' : 'fallback'
     });
   } catch (err) {
-    res.status(503).json({ ok: false, db: 'error', error: err.message });
+    return res.status(503).json({
+      ok: false,
+      db: 'error',
+      redis: isRedisReady() ? 'connected' : 'fallback',
+      error: IS_PROD ? 'Database unavailable' : err.message
+    });
   }
 });
 
-app.use(async (req, res, next) => {
+// Ensure MongoDB connection before all API routes
+app.use('/api', async (req, res, next) => {
   try {
     await connectMongo();
-    next();
-  } catch (err) {
-    console.error('Mongo connect err:', err.message);
-    res.status(503).json({ error: 'Database unavailable' });
+    return next();
+  } catch {
+    return res.status(503).json({ error: 'Database unavailable' });
   }
 });
 
-// ─── Schemas ────────────────────────────────────────────────────────────────
+// ─── Schemas ─────────────────────────────────────────────────────────────────
 
 const HospitalSchema = new mongoose.Schema({
-  name:    { type: String, required: true },
-  address: String,
-  phone:   String,
+  name:      { type: String, required: true },
+  address:   String,
+  phone:     String,
   createdAt: { type: Date, default: Date.now }
 });
-const Hospital = mongoose.model('Hospital', HospitalSchema);
+const Hospital = mongoose.models.Hospital || mongoose.model('Hospital', HospitalSchema);
 
 const DepartmentSchema = new mongoose.Schema({
-  hospitalId: { type: mongoose.Schema.Types.ObjectId, ref: 'Hospital', required: true },
-  name:       { type: String, required: true },   // e.g. "OPD", "Cardiology"
-  code:       { type: String, required: true },   // e.g. "opd", "card"
-  counters:   [{ label: String }],                // e.g. [{label:"Counter 1"},{label:"Counter 2"}]
-  avgServiceSeconds: { type: Number, default: 300 }, // rolling avg seconds per token
-  isActive:   { type: Boolean, default: true },
-  createdAt:  { type: Date, default: Date.now }
+  hospitalId:        { type: mongoose.Schema.Types.ObjectId, ref: 'Hospital', required: true },
+  name:              { type: String, required: true },
+  code:              { type: String, required: true },
+  counters:          [{ label: String }],
+  avgServiceSeconds: { type: Number, default: 300 },
+  isActive:          { type: Boolean, default: true },
+  createdAt:         { type: Date, default: Date.now }
 });
-const Department = mongoose.model('Department', DepartmentSchema);
+const Department = mongoose.models.Department || mongoose.model('Department', DepartmentSchema);
 
 const StaffSchema = new mongoose.Schema({
-  hospitalId:  { type: mongoose.Schema.Types.ObjectId, ref: 'Hospital' },
-  username:    { type: String, unique: true },
+  hospitalId:   { type: mongoose.Schema.Types.ObjectId, ref: 'Hospital' },
+  username:     { type: String, unique: true },
   passwordHash: String,
-  role:        { type: String, enum: ['admin', 'reception', 'doctor'], default: 'reception' },
-  name:        String,
-  deptId:      { type: mongoose.Schema.Types.ObjectId, ref: 'Department' }, // assigned dept
-  counterLabel: String,  // e.g. "Counter 2"
-  createdAt:   { type: Date, default: Date.now }
+  role:         { type: String, enum: ['admin', 'reception', 'doctor'], default: 'reception' },
+  name:         String,
+  deptId:       { type: mongoose.Schema.Types.ObjectId, ref: 'Department' },
+  counterLabel: String,
+  createdAt:    { type: Date, default: Date.now }
 });
-const Staff = mongoose.model('Staff', StaffSchema);
+const Staff = mongoose.models.Staff || mongoose.model('Staff', StaffSchema);
 
 const TokenSchema = new mongoose.Schema({
   hospitalId:      { type: mongoose.Schema.Types.ObjectId, ref: 'Hospital' },
@@ -140,77 +181,104 @@ const TokenSchema = new mongoose.Schema({
   tokenNumber:     Number,
   patientName:     String,
   phone:           String,
-  status:          { type: String, default: 'waiting', enum: ['waiting','active','done','skipped'] },
-  priority:        { type: String, default: 'normal', enum: ['normal','elderly','emergency'] },
+  status:          { type: String, default: 'waiting', enum: ['waiting', 'active', 'done', 'skipped'] },
+  priority:        { type: String, default: 'normal', enum: ['normal', 'elderly', 'emergency'] },
   source:          { type: String, default: 'app' },
   assignedCounter: String,
   calledBy:        { type: mongoose.Schema.Types.ObjectId, ref: 'Staff' },
   createdAt:       { type: Date, default: Date.now },
   calledAt:        Date,
   servedAt:        Date,
-  serviceSeconds:  Number   // how long this token took (set when marked done)
+  serviceSeconds:  Number
 });
-const Token = mongoose.model('Token', TokenSchema);
+const Token = mongoose.models.Token || mongoose.model('Token', TokenSchema);
 
-// ─── Helpers ────────────────────────────────────────────────────────────────
+// ─── Helpers ─────────────────────────────────────────────────────────────────
+
+const VALID_PRIORITIES = new Set(['normal', 'elderly', 'emergency']);
+const VALID_ROLES = new Set(['admin', 'reception', 'doctor']);
+const PRIORITY_ORDER = { emergency: 0, elderly: 1, normal: 2 };
+const STATUS_ORDER = { active: 0, waiting: 1, done: 2, skipped: 3 };
+
+function isValidId(id) {
+  return typeof id === 'string' && mongoose.Types.ObjectId.isValid(id);
+}
+
+function normalizeOptionalId(id) {
+  if (!id) return undefined;
+  return isValidId(String(id)) ? String(id) : null;
+}
 
 function generateJWT(staff) {
+  if (!JWT_SECRET) {
+    throw new Error('JWT_SECRET environment variable is not configured');
+  }
   return jwt.sign(
-    { id: staff._id, username: staff.username, role: staff.role, name: staff.name,
-      hospitalId: staff.hospitalId?.toString(), deptId: staff.deptId?.toString(),
-      counterLabel: staff.counterLabel },
-    SECRET,
+    {
+      id: staff._id,
+      username: staff.username,
+      role: staff.role,
+      name: staff.name,
+      hospitalId: staff.hospitalId?.toString(),
+      deptId: staff.deptId?.toString(),
+      counterLabel: staff.counterLabel
+    },
+    JWT_SECRET,
     { expiresIn: '8h' }
   );
 }
 
 function authMiddleware(req, res, next) {
+  if (!JWT_SECRET) {
+    return res.status(500).json({ error: 'Authentication service misconfigured' });
+  }
   const header = req.headers.authorization;
-  if (!header) return res.status(401).json({ error: 'no token' });
+  if (!header || !header.startsWith('Bearer ')) {
+    return res.status(401).json({ error: 'no token' });
+  }
   try {
-    req.staff = jwt.verify(header.split(' ')[1], SECRET);
-    next();
+    req.staff = jwt.verify(header.split(' ')[1], JWT_SECRET);
+    return next();
   } catch {
-    res.status(401).json({ error: 'invalid token' });
+    return res.status(401).json({ error: 'invalid token' });
   }
 }
 
 function adminOnly(req, res, next) {
-  if (req.staff.role !== 'admin') return res.status(403).json({ error: 'admin only' });
-  next();
+  if (req.staff?.role !== 'admin') {
+    return res.status(403).json({ error: 'admin only' });
+  }
+  return next();
 }
 
 async function getNextTokenNumber(deptId) {
-  if (redis && redis.status === 'ready') {
+  if (isRedisReady()) {
     try {
       return await redis.incr(`dept:${deptId}:counter`);
     } catch (e) {
       console.warn('Redis incr failed, using Mongo fallback:', e.message);
     }
   }
-  const last = await Token.findOne({ deptId }).sort({ tokenNumber: -1 });
+  const last = await Token.findOne({ deptId }).sort({ tokenNumber: -1 }).select('tokenNumber').lean();
   return (last?.tokenNumber || 0) + 1;
 }
 
-/** Returns estimated wait seconds for position `position` (1-based) in a dept */
-async function estimateWait(dept, position) {
-  const avg = dept.avgServiceSeconds || 300;
+function estimateWait(dept, position) {
+  const avg = dept?.avgServiceSeconds || 300;
   return avg * position;
 }
 
-/** Update rolling avg service time for a dept after a token is done */
 async function updateAvgService(deptId, serviceSeconds) {
   if (!serviceSeconds || serviceSeconds <= 0) return;
   const dept = await Department.findById(deptId);
   if (!dept) return;
-  // exponential moving average (alpha=0.2)
-  dept.avgServiceSeconds = Math.round(0.8 * dept.avgServiceSeconds + 0.2 * serviceSeconds);
+  dept.avgServiceSeconds = Math.round(0.8 * (dept.avgServiceSeconds || 300) + 0.2 * serviceSeconds);
   await dept.save();
 }
 
 async function sendSMS(phone, message) {
-  if (!twilioClient) {
-    console.log('[SMS skipped - Twilio not configured]', message);
+  if (!twilioClient || !process.env.TWILIO_FROM) {
+    console.log('[SMS skipped - Twilio not configured]');
     return;
   }
   try {
@@ -224,108 +292,199 @@ async function sendSMS(phone, message) {
   }
 }
 
+// Wrap async Express handlers so errors never crash the process
+const asyncHandler = fn => (req, res, next) => Promise.resolve(fn(req, res, next)).catch(next);
+
 // ─── Auth Routes ─────────────────────────────────────────────────────────────
 
-app.post('/api/staff/login', async (req, res) => {
-  const { username, password } = req.body;
-  const staff = await Staff.findOne({ username });
-  if (!staff) return res.status(401).json({ error: 'invalid credentials' });
+app.post('/api/staff/login', asyncHandler(async (req, res) => {
+  const { username, password } = req.body || {};
+  if (typeof username !== 'string' || typeof password !== 'string' || !username.trim() || !password) {
+    return res.status(400).json({ error: 'username and password required' });
+  }
+  const staff = await Staff.findOne({ username: username.trim() });
+  if (!staff || !staff.passwordHash) {
+    return res.status(401).json({ error: 'invalid credentials' });
+  }
   const ok = await bcrypt.compare(password, staff.passwordHash);
   if (!ok) return res.status(401).json({ error: 'invalid credentials' });
-  res.json({
+  if (!JWT_SECRET) {
+    return res.status(500).json({ error: 'Authentication service misconfigured' });
+  }
+  return res.json({
     token: generateJWT(staff),
-    staff: { username: staff.username, name: staff.name, role: staff.role,
-             deptId: staff.deptId, counterLabel: staff.counterLabel }
+    staff: {
+      username: staff.username,
+      name: staff.name,
+      role: staff.role,
+      deptId: staff.deptId,
+      counterLabel: staff.counterLabel
+    }
   });
-});
+}));
 
 // ─── Admin: Hospital Management ──────────────────────────────────────────────
 
-app.get('/api/admin/hospitals', authMiddleware, adminOnly, async (req, res) => {
+app.get('/api/admin/hospitals', authMiddleware, adminOnly, asyncHandler(async (req, res) => {
   const hospitals = await Hospital.find().sort({ createdAt: -1 });
-  res.json(hospitals);
-});
+  return res.json(hospitals);
+}));
 
-app.post('/api/admin/hospitals', authMiddleware, adminOnly, async (req, res) => {
-  const { name, address, phone } = req.body;
-  if (!name) return res.status(400).json({ error: 'name required' });
-  const h = await Hospital.create({ name, address, phone });
-  res.json(h);
-});
+app.post('/api/admin/hospitals', authMiddleware, adminOnly, asyncHandler(async (req, res) => {
+  const { name, address, phone } = req.body || {};
+  if (!name || typeof name !== 'string' || !name.trim()) {
+    return res.status(400).json({ error: 'name required' });
+  }
+  const h = await Hospital.create({ name: name.trim(), address, phone });
+  return res.json(h);
+}));
 
-app.put('/api/admin/hospitals/:hId', authMiddleware, adminOnly, async (req, res) => {
-  const h = await Hospital.findByIdAndUpdate(req.params.hId, req.body, { new: true });
-  res.json(h);
-});
+app.put('/api/admin/hospitals/:hId', authMiddleware, adminOnly, asyncHandler(async (req, res) => {
+  if (!isValidId(req.params.hId)) return res.status(400).json({ error: 'invalid hospitalId' });
+  const { name, address, phone } = req.body || {};
+  const updates = {};
+  if (name !== undefined) updates.name = name;
+  if (address !== undefined) updates.address = address;
+  if (phone !== undefined) updates.phone = phone;
+  const h = await Hospital.findByIdAndUpdate(req.params.hId, updates, { new: true });
+  if (!h) return res.status(404).json({ error: 'hospital not found' });
+  return res.json(h);
+}));
 
 // ─── Admin: Department Management ────────────────────────────────────────────
 
-app.get('/api/admin/hospitals/:hId/departments', authMiddleware, adminOnly, async (req, res) => {
+app.get('/api/admin/hospitals/:hId/departments', authMiddleware, adminOnly, asyncHandler(async (req, res) => {
+  if (!isValidId(req.params.hId)) return res.status(400).json({ error: 'invalid hospitalId' });
   const depts = await Department.find({ hospitalId: req.params.hId });
-  res.json(depts);
-});
+  return res.json(depts);
+}));
 
-app.post('/api/admin/hospitals/:hId/departments', authMiddleware, adminOnly, async (req, res) => {
-  const { name, code, counters } = req.body;
+app.post('/api/admin/hospitals/:hId/departments', authMiddleware, adminOnly, asyncHandler(async (req, res) => {
+  if (!isValidId(req.params.hId)) return res.status(400).json({ error: 'invalid hospitalId' });
+  const { name, code, counters, avgServiceSeconds } = req.body || {};
   if (!name || !code) return res.status(400).json({ error: 'name and code required' });
+  const hospital = await Hospital.findById(req.params.hId);
+  if (!hospital) return res.status(404).json({ error: 'hospital not found' });
   const dept = await Department.create({
     hospitalId: req.params.hId,
-    name,
-    code: code.toLowerCase(),
-    counters: counters || [{ label: 'Counter 1' }]
+    name: String(name).trim(),
+    code: String(code).trim().toLowerCase(),
+    counters: Array.isArray(counters) && counters.length ? counters : [{ label: 'Counter 1' }],
+    ...(Number(avgServiceSeconds) > 0 ? { avgServiceSeconds: Number(avgServiceSeconds) } : {})
   });
-  res.json(dept);
-});
+  return res.json(dept);
+}));
 
-app.put('/api/admin/departments/:dId', authMiddleware, adminOnly, async (req, res) => {
-  const dept = await Department.findByIdAndUpdate(req.params.dId, req.body, { new: true });
-  res.json(dept);
-});
+app.put('/api/admin/departments/:dId', authMiddleware, adminOnly, asyncHandler(async (req, res) => {
+  if (!isValidId(req.params.dId)) return res.status(400).json({ error: 'invalid deptId' });
+  const { name, code, counters, avgServiceSeconds, isActive } = req.body || {};
+  const updates = {};
+  if (name !== undefined) updates.name = String(name).trim();
+  if (code !== undefined) updates.code = String(code).trim().toLowerCase();
+  if (counters !== undefined) updates.counters = counters;
+  if (avgServiceSeconds !== undefined && Number(avgServiceSeconds) > 0) updates.avgServiceSeconds = Number(avgServiceSeconds);
+  if (isActive !== undefined) updates.isActive = Boolean(isActive);
+  const dept = await Department.findByIdAndUpdate(req.params.dId, updates, { new: true });
+  if (!dept) return res.status(404).json({ error: 'dept not found' });
+  return res.json(dept);
+}));
 
-app.delete('/api/admin/departments/:dId', authMiddleware, adminOnly, async (req, res) => {
-  await Department.findByIdAndUpdate(req.params.dId, { isActive: false });
-  res.json({ success: true });
-});
+app.delete('/api/admin/departments/:dId', authMiddleware, adminOnly, asyncHandler(async (req, res) => {
+  if (!isValidId(req.params.dId)) return res.status(400).json({ error: 'invalid deptId' });
+  const dept = await Department.findByIdAndUpdate(req.params.dId, { isActive: false }, { new: true });
+  if (!dept) return res.status(404).json({ error: 'dept not found' });
+  return res.json({ success: true });
+}));
 
 // ─── Admin: Staff Management ──────────────────────────────────────────────────
 
-app.get('/api/admin/staff', authMiddleware, adminOnly, async (req, res) => {
+app.get('/api/admin/staff', authMiddleware, adminOnly, asyncHandler(async (req, res) => {
   const staff = await Staff.find().select('-passwordHash').populate('deptId', 'name');
-  res.json(staff);
-});
+  return res.json(staff);
+}));
 
-app.post('/api/admin/staff', authMiddleware, adminOnly, async (req, res) => {
-  const { username, password, name, role, hospitalId, deptId, counterLabel } = req.body;
+app.post('/api/admin/staff', authMiddleware, adminOnly, asyncHandler(async (req, res) => {
+  const { username, password, name, role, hospitalId, deptId, counterLabel } = req.body || {};
   if (!username || !password) return res.status(400).json({ error: 'missing fields' });
-  if (await Staff.findOne({ username })) return res.status(400).json({ error: 'username taken' });
-  const hash = await bcrypt.hash(password, 10);
-  const s = await Staff.create({ username, passwordHash: hash, name, role, hospitalId, deptId, counterLabel });
-  res.json({ success: true, id: s._id });
-});
+  const safeRole = role && VALID_ROLES.has(role) ? role : 'reception';
+  const safeHospitalId = normalizeOptionalId(hospitalId);
+  const safeDeptId = normalizeOptionalId(deptId);
+  if (safeHospitalId === null) return res.status(400).json({ error: 'invalid hospitalId' });
+  if (safeDeptId === null) return res.status(400).json({ error: 'invalid deptId' });
+  if (await Staff.findOne({ username: String(username).trim() })) {
+    return res.status(400).json({ error: 'username taken' });
+  }
+  const passwordHash = await bcrypt.hash(String(password), 10);
+  const s = await Staff.create({
+    username: String(username).trim(),
+    passwordHash,
+    name: name ? String(name).trim() : '',
+    role: safeRole,
+    hospitalId: safeHospitalId,
+    deptId: safeDeptId,
+    counterLabel: counterLabel ? String(counterLabel).trim() : ''
+  });
+  return res.json({ success: true, id: s._id });
+}));
 
-app.put('/api/admin/staff/:sId', authMiddleware, adminOnly, async (req, res) => {
-  const { password, ...rest } = req.body;
-  if (password) rest.passwordHash = await bcrypt.hash(password, 10);
-  const s = await Staff.findByIdAndUpdate(req.params.sId, rest, { new: true }).select('-passwordHash');
-  res.json(s);
-});
+app.put('/api/admin/staff/:sId', authMiddleware, adminOnly, asyncHandler(async (req, res) => {
+  if (!isValidId(req.params.sId)) return res.status(400).json({ error: 'invalid staffId' });
+  const { password, name, role, hospitalId, deptId, counterLabel } = req.body || {};
+  const updates = {};
+  if (name !== undefined) updates.name = String(name).trim();
+  if (role !== undefined) {
+    if (!VALID_ROLES.has(role)) return res.status(400).json({ error: 'invalid role' });
+    updates.role = role;
+  }
+  if (hospitalId !== undefined) {
+    const safeH = normalizeOptionalId(hospitalId);
+    if (safeH === null) return res.status(400).json({ error: 'invalid hospitalId' });
+    updates.hospitalId = safeH;
+  }
+  if (deptId !== undefined) {
+    const safeD = normalizeOptionalId(deptId);
+    if (safeD === null) return res.status(400).json({ error: 'invalid deptId' });
+    updates.deptId = safeD;
+  }
+  if (counterLabel !== undefined) updates.counterLabel = String(counterLabel).trim();
+  if (password) updates.passwordHash = await bcrypt.hash(String(password), 10);
+  const s = await Staff.findByIdAndUpdate(req.params.sId, updates, { new: true }).select('-passwordHash');
+  if (!s) return res.status(404).json({ error: 'staff not found' });
+  return res.json(s);
+}));
 
-app.delete('/api/admin/staff/:sId', authMiddleware, adminOnly, async (req, res) => {
-  await Staff.findByIdAndDelete(req.params.sId);
-  res.json({ success: true });
-});
+app.delete('/api/admin/staff/:sId', authMiddleware, adminOnly, asyncHandler(async (req, res) => {
+  if (!isValidId(req.params.sId)) return res.status(400).json({ error: 'invalid staffId' });
+  const deleted = await Staff.findByIdAndDelete(req.params.sId);
+  if (!deleted) return res.status(404).json({ error: 'staff not found' });
+  return res.json({ success: true });
+}));
 
 // ─── Admin: Analytics ────────────────────────────────────────────────────────
 
-app.get('/api/admin/analytics', authMiddleware, adminOnly, async (req, res) => {
+app.get('/api/admin/analytics', authMiddleware, adminOnly, asyncHandler(async (req, res) => {
   const { hId, deptId, from, to } = req.query;
   const match = {};
-  if (hId)    match.hospitalId =new mongoose.Types.ObjectId(hId);
-  if (deptId) match.deptId     =new mongoose.Types.ObjectId(deptId);
+  if (hId) {
+    if (!isValidId(hId)) return res.status(400).json({ error: 'invalid hId' });
+    match.hospitalId = new mongoose.Types.ObjectId(hId);
+  }
+  if (deptId) {
+    if (!isValidId(deptId)) return res.status(400).json({ error: 'invalid deptId' });
+    match.deptId = new mongoose.Types.ObjectId(deptId);
+  }
   if (from || to) {
     match.createdAt = {};
-    if (from) match.createdAt.$gte = new Date(from);
-    if (to)   match.createdAt.$lte = new Date(to);
+    if (from) {
+      const d = new Date(from);
+      if (Number.isNaN(d.getTime())) return res.status(400).json({ error: 'invalid from date' });
+      match.createdAt.$gte = d;
+    }
+    if (to) {
+      const d = new Date(to);
+      if (Number.isNaN(d.getTime())) return res.status(400).json({ error: 'invalid to date' });
+      match.createdAt.$lte = d;
+    }
   }
 
   const [totals, byStatus, byPriority, byHour] = await Promise.all([
@@ -335,143 +494,138 @@ app.get('/api/admin/analytics', authMiddleware, adminOnly, async (req, res) => {
     Token.aggregate([
       { $match: match },
       { $group: { _id: { $hour: '$createdAt' }, count: { $sum: 1 } } },
-      { $sort: { '_id': 1 } }
+      { $sort: { _id: 1 } }
     ])
   ]);
 
-  res.json({ totals, byStatus, byPriority, byHour });
-});
+  return res.json({ totals, byStatus, byPriority, byHour });
+}));
 
 // ─── Admin: Reset Department Queue ───────────────────────────────────────────
 
-app.post('/api/admin/dept/:dId/reset', authMiddleware, adminOnly, async (req, res) => {
+app.post('/api/admin/dept/:dId/reset', authMiddleware, adminOnly, asyncHandler(async (req, res) => {
   const { dId } = req.params;
-  try {
-    const result = await Token.deleteMany({ deptId: dId });
-    if (redis && redis.status === 'ready') await redis.set(`dept:${dId}:counter`, 0);
-    await Department.findByIdAndUpdate(dId, { avgServiceSeconds: 300 });
-    io.to(`dept_${dId}`).emit('queue-updated');
-    res.json({ success: true, deletedTokens: result.deletedCount });
-  } catch (err) {
-    console.error('Reset error', err);
-    res.status(500).json({ error: 'Reset failed' });
+  if (!isValidId(dId)) return res.status(400).json({ error: 'invalid deptId' });
+  const result = await Token.deleteMany({ deptId: dId });
+  if (isRedisReady()) {
+    try { await redis.set(`dept:${dId}:counter`, 0); } catch (e) { console.warn('Redis reset warn:', e.message); }
   }
-});
+  await Department.findByIdAndUpdate(dId, { avgServiceSeconds: 300 });
+  io.to(`dept_${dId}`).emit('queue-updated');
+  return res.json({ success: true, deletedTokens: result.deletedCount });
+}));
 
-app.post('/api/admin/hospital/:hId/reset-all', authMiddleware, adminOnly, async (req, res) => {
+app.post('/api/admin/hospital/:hId/reset-all', authMiddleware, adminOnly, asyncHandler(async (req, res) => {
   const { hId } = req.params;
-  try {
-    const depts = await Department.find({ hospitalId: hId });
-    const result = await Token.deleteMany({ hospitalId: hId });
-    if (redis && redis.status === 'ready') {
-      for (const d of depts) {
-        await redis.set(`dept:${d._id}:counter`, 0);
-        io.to(`dept_${d._id}`).emit('queue-updated');
-      }
+  if (!isValidId(hId)) return res.status(400).json({ error: 'invalid hospitalId' });
+  const depts = await Department.find({ hospitalId: hId });
+  const result = await Token.deleteMany({ hospitalId: hId });
+  for (const d of depts) {
+    if (isRedisReady()) {
+      try { await redis.set(`dept:${d._id}:counter`, 0); } catch (e) { console.warn('Redis reset warn:', e.message); }
     }
-    await Department.updateMany({ hospitalId: hId }, { avgServiceSeconds: 300 });
-    res.json({ success: true, deletedTokens: result.deletedCount, deptsReset: depts.length });
-  } catch (err) {
-    console.error('Reset all error', err);
-    res.status(500).json({ error: 'Reset failed' });
+    io.to(`dept_${d._id}`).emit('queue-updated');
   }
-});
+  await Department.updateMany({ hospitalId: hId }, { avgServiceSeconds: 300 });
+  return res.json({ success: true, deletedTokens: result.deletedCount, deptsReset: depts.length });
+}));
 
 // ─── Public: List hospitals & departments ─────────────────────────────────────
 
-app.get('/api/public/hospitals', async (req, res) => {
-  const hospitals = await Hospital.find();
-  res.json(hospitals);
-});
+app.get('/api/public/hospitals', asyncHandler(async (req, res) => {
+  const hospitals = await Hospital.find().sort({ name: 1 });
+  return res.json(hospitals);
+}));
 
-app.get('/api/public/hospitals/:hId/departments', async (req, res) => {
+app.get('/api/public/hospitals/:hId/departments', asyncHandler(async (req, res) => {
+  if (!isValidId(req.params.hId)) return res.status(400).json({ error: 'invalid hospitalId' });
   const depts = await Department.find({ hospitalId: req.params.hId, isActive: true })
     .select('name code counters avgServiceSeconds');
-  res.json(depts);
-});
+  return res.json(depts);
+}));
 
 // ─── Patient: Book Token ──────────────────────────────────────────────────────
 
-app.post('/api/hospital/:hId/dept/:dId/token', async (req, res) => {
-  try {
-    const { patientName, phone, priority, source } = req.body;
-    if (!phone || !/^\d{10}$/.test(phone.trim()))
-      return res.status(400).json({ error: 'Phone number must be exactly 10 digits' });
-    const dept = await Department.findById(req.params.dId);
-    if (!dept) return res.status(404).json({ error: 'dept not found' });
+app.post('/api/hospital/:hId/dept/:dId/token', asyncHandler(async (req, res) => {
+  if (!isValidId(req.params.hId)) return res.status(400).json({ error: 'invalid hospitalId' });
+  if (!isValidId(req.params.dId)) return res.status(400).json({ error: 'invalid deptId' });
 
-    const tokenNumber = await getNextTokenNumber(dept._id);
+  const { patientName, phone, priority, source } = req.body || {};
+  const cleanName = typeof patientName === 'string' ? patientName.trim() : '';
+  const cleanPhone = typeof phone === 'string' ? phone.trim() : '';
+  const safePriority = priority && VALID_PRIORITIES.has(priority) ? priority : 'normal';
 
-    // Count how many are ahead
-    const ahead = await Token.countDocuments({ deptId: dept._id, status: 'waiting' });
-    const etaSeconds = await estimateWait(dept, ahead + 1);
-    const etaMin = Math.ceil(etaSeconds / 60);
-
-    const token = await Token.create({
-      hospitalId: req.params.hId,
-      deptId: dept._id,
-      deptCode: dept.code,
-      tokenNumber,
-      patientName,
-      phone,
-      priority: priority || 'normal',
-      source: source || 'app'
-    });
-
-    io.to(`dept_${dept._id}`).emit('queue-updated');
-
-    // SMS notification
-    if (phone) {
-      const msg = `HQS: Your token for ${dept.name} is *${tokenNumber}*. Approx wait: ${etaMin} min. Show this at reception.`;
-      sendSMS(phone, msg);
-    }
-
-    return res.json({ success: true, tokenNumber, etaMinutes: etaMin, deptId: dept._id });
-  } catch (err) {
-    console.error('create token err', err);
-    return res.status(500).json({ error: 'server error' });
+  if (!cleanName) {
+    return res.status(400).json({ error: 'Patient name is required' });
   }
-});
+  if (!cleanPhone || !/^\d{10}$/.test(cleanPhone)) {
+    return res.status(400).json({ error: 'Phone number must be exactly 10 digits' });
+  }
+
+  const dept = await Department.findOne({ _id: req.params.dId, hospitalId: req.params.hId, isActive: true });
+  if (!dept) return res.status(404).json({ error: 'dept not found' });
+
+  const tokenNumber = await getNextTokenNumber(dept._id);
+  const ahead = await Token.countDocuments({ deptId: dept._id, status: 'waiting' });
+  const etaSeconds = estimateWait(dept, ahead + 1);
+  const etaMin = Math.ceil(etaSeconds / 60);
+
+  await Token.create({
+    hospitalId: req.params.hId,
+    deptId: dept._id,
+    deptCode: dept.code,
+    tokenNumber,
+    patientName: cleanName,
+    phone: cleanPhone,
+    priority: safePriority,
+    source: source || 'app'
+  });
+
+  io.to(`dept_${dept._id}`).emit('queue-updated');
+
+  const msg = `HQS: Your token for ${dept.name} is *${tokenNumber}*. Approx wait: ${etaMin} min. Show this at reception.`;
+  sendSMS(cleanPhone, msg);
+
+  return res.json({ success: true, tokenNumber, etaMinutes: etaMin, deptId: dept._id });
+}));
 
 // ─── Patient: Token Status Check ──────────────────────────────────────────────
 
-app.get('/api/token/status', async (req, res) => {
+app.get('/api/token/status', asyncHandler(async (req, res) => {
   const { tokenNumber, deptId } = req.query;
   if (!tokenNumber || !deptId) return res.status(400).json({ error: 'tokenNumber and deptId required' });
-  if (!mongoose.Types.ObjectId.isValid(deptId)) return res.status(400).json({ error: 'invalid deptId' });
+  if (!isValidId(deptId)) return res.status(400).json({ error: 'invalid deptId' });
 
-  try {
-    const token = await Token.findOne({ tokenNumber: parseInt(tokenNumber), deptId });
-    if (!token) return res.status(404).json({ error: 'token not found' });
-
-    const dept = await Department.findById(deptId);
-    const ahead = await Token.countDocuments({ deptId, tokenNumber: { $lt: token.tokenNumber }, status: 'waiting' });
-    const etaSeconds = token.status === 'waiting' ? await estimateWait(dept, ahead + 1) : 0;
-
-    res.json({
-      tokenNumber: token.tokenNumber,
-      patientName: token.patientName,
-      status: token.status,
-      priority: token.priority,
-      positionAhead: ahead,
-      etaMinutes: Math.ceil(etaSeconds / 60),
-      assignedCounter: token.assignedCounter,
-      deptName: dept?.name
-    });
-  } catch (err) {
-    console.error('Token status error', err);
-    res.status(500).json({ error: 'server error' });
+  const parsedNum = Number.parseInt(tokenNumber, 10);
+  if (!Number.isInteger(parsedNum) || parsedNum <= 0) {
+    return res.status(400).json({ error: 'invalid tokenNumber' });
   }
-});
+
+  const token = await Token.findOne({ tokenNumber: parsedNum, deptId });
+  if (!token) return res.status(404).json({ error: 'token not found' });
+
+  const dept = await Department.findById(deptId);
+  if (!dept) return res.status(404).json({ error: 'dept not found' });
+
+  const ahead = await Token.countDocuments({ deptId, tokenNumber: { $lt: token.tokenNumber }, status: 'waiting' });
+  const etaSeconds = token.status === 'waiting' ? estimateWait(dept, ahead + 1) : 0;
+
+  return res.json({
+    tokenNumber: token.tokenNumber,
+    patientName: token.patientName,
+    status: token.status,
+    priority: token.priority,
+    positionAhead: ahead,
+    etaMinutes: Math.ceil(etaSeconds / 60),
+    assignedCounter: token.assignedCounter,
+    deptName: dept.name
+  });
+}));
 
 // ─── Staff: Queue ─────────────────────────────────────────────────────────────
 
-app.get('/api/dept/:dId/queue', authMiddleware, async (req, res) => {
-  // Fetch all tokens and sort in-memory so priority order is correct:
-  // active first → waiting (emergency → elderly → normal by tokenNumber) → done → skipped
-  const PRIORITY_ORDER = { emergency: 0, elderly: 1, normal: 2 };
-  const STATUS_ORDER   = { active: 0, waiting: 1, done: 2, skipped: 3 };
-
+app.get('/api/dept/:dId/queue', authMiddleware, asyncHandler(async (req, res) => {
+  if (!isValidId(req.params.dId)) return res.status(400).json({ error: 'invalid deptId' });
   const tokens = await Token.find({ deptId: req.params.dId }).limit(500).lean();
 
   tokens.sort((a, b) => {
@@ -484,76 +638,81 @@ app.get('/api/dept/:dId/queue', authMiddleware, async (req, res) => {
     return a.tokenNumber - b.tokenNumber;
   });
 
-  res.json(tokens);
-});
+  return res.json(tokens);
+}));
 
-app.get('/api/dept/:dId/summary', authMiddleware, async (req, res) => {
+app.get('/api/dept/:dId/summary', authMiddleware, asyncHandler(async (req, res) => {
   const deptId = req.params.dId;
+  if (!isValidId(deptId)) return res.status(400).json({ error: 'invalid deptId' });
   const dept = await Department.findById(deptId);
+  if (!dept) return res.status(404).json({ error: 'dept not found' });
+
   const [waiting, active, done, skipped] = await Promise.all([
     Token.countDocuments({ deptId, status: 'waiting' }),
     Token.countDocuments({ deptId, status: 'active' }),
     Token.countDocuments({ deptId, status: 'done' }),
     Token.countDocuments({ deptId, status: 'skipped' })
   ]);
-  const waitingTokens = await Token.find({ deptId, status: 'waiting' }).sort({ tokenNumber: 1 });
-  const etaMinutes = waitingTokens.length
-    ? Math.ceil(await estimateWait(dept, 1) / 60)
-    : 0;
-  res.json({ waiting, active, done, skipped, etaMinutes, avgServiceSeconds: dept?.avgServiceSeconds });
-});
+  const etaMinutes = waiting > 0 ? Math.ceil(estimateWait(dept, 1) / 60) : 0;
+  return res.json({ waiting, active, done, skipped, etaMinutes, avgServiceSeconds: dept.avgServiceSeconds });
+}));
 
 // ─── Staff: Call Next ─────────────────────────────────────────────────────────
 
-app.post('/api/dept/:dId/staff/call', authMiddleware, async (req, res) => {
+app.post('/api/dept/:dId/staff/call', authMiddleware, asyncHandler(async (req, res) => {
   const deptId = req.params.dId;
-  const { counterLabel } = req.body; // which counter is calling
-  try {
-    // Complete current active token for this counter (if any)
-    const prev = await Token.findOne({ deptId, status: 'active', assignedCounter: counterLabel || { $exists: true } });
-    if (prev) {
-      const serviceSeconds = prev.calledAt ? Math.round((Date.now() - prev.calledAt) / 1000) : null;
-      prev.status = 'done';
-      prev.servedAt = new Date();
-      prev.serviceSeconds = serviceSeconds;
-      await prev.save();
-      if (serviceSeconds) await updateAvgService(deptId, serviceSeconds);
-    }
+  if (!isValidId(deptId)) return res.status(400).json({ error: 'invalid deptId' });
+  const { counterLabel } = req.body || {};
 
-    // Sort: emergency first, then elderly, then normal, then by token number
-    const priorityOrder = { emergency: 0, elderly: 1, normal: 2 };
-    const waiting = await Token.find({ deptId, status: 'waiting' }).sort({ tokenNumber: 1 });
-    if (!waiting.length) return res.json({ success: false, message: 'no waiting tokens' });
-
-    waiting.sort((a, b) => (priorityOrder[a.priority] - priorityOrder[b.priority]) || a.tokenNumber - b.tokenNumber);
-    const next = waiting[0];
-
-    next.status = 'active';
-    next.calledAt = new Date();
-    next.assignedCounter = counterLabel || req.staff.counterLabel || 'Counter 1';
-    next.calledBy = req.staff.id;
-    await next.save();
-
-    io.to(`dept_${deptId}`).emit('call-token', { tokenNumber: next.tokenNumber, counter: next.assignedCounter });
-    io.to(`dept_${deptId}`).emit('queue-updated');
-
-    // SMS to patient
-    if (next.phone) {
-      sendSMS(next.phone, `HQS: Token ${next.tokenNumber} — please proceed to ${next.assignedCounter}.`);
-    }
-
-    return res.json({ success: true, token: next.tokenNumber, counter: next.assignedCounter });
-  } catch (err) {
-    console.error('call next err', err);
-    return res.status(500).json({ error: 'server error' });
+  // Complete current active token for this counter (if any)
+  const prev = await Token.findOne({ deptId, status: 'active', assignedCounter: counterLabel || { $exists: true } });
+  if (prev) {
+    const serviceSeconds = prev.calledAt ? Math.round((Date.now() - prev.calledAt) / 1000) : null;
+    prev.status = 'done';
+    prev.servedAt = new Date();
+    prev.serviceSeconds = serviceSeconds;
+    await prev.save();
+    if (serviceSeconds) await updateAvgService(deptId, serviceSeconds);
   }
-});
+
+  // Priority order: emergency -> elderly -> normal -> tokenNumber
+  const waiting = await Token.find({ deptId, status: 'waiting' }).sort({ tokenNumber: 1 });
+  if (!waiting.length) return res.json({ success: false, message: 'no waiting tokens' });
+
+  waiting.sort((a, b) => (PRIORITY_ORDER[a.priority] - PRIORITY_ORDER[b.priority]) || a.tokenNumber - b.tokenNumber);
+  const next = waiting[0];
+
+  next.status = 'active';
+  next.calledAt = new Date();
+  next.assignedCounter = counterLabel || req.staff.counterLabel || 'Counter 1';
+  next.calledBy = req.staff.id;
+  await next.save();
+
+  io.to(`dept_${deptId}`).emit('call-token', { tokenNumber: next.tokenNumber, counter: next.assignedCounter });
+  io.to(`dept_${deptId}`).emit('queue-updated');
+
+  if (next.phone) {
+    sendSMS(next.phone, `HQS: Token ${next.tokenNumber} — please proceed to ${next.assignedCounter}.`);
+  }
+
+  return res.json({ success: true, token: next.tokenNumber, counter: next.assignedCounter });
+}));
 
 // ─── Staff: Mark Done / Skip ──────────────────────────────────────────────────
 
-app.post('/api/dept/:dId/staff/mark', authMiddleware, async (req, res) => {
-  const { tokenNumber, action } = req.body;
-  const t = await Token.findOne({ deptId: req.params.dId, tokenNumber });
+app.post('/api/dept/:dId/staff/mark', authMiddleware, asyncHandler(async (req, res) => {
+  const { dId } = req.params;
+  if (!isValidId(dId)) return res.status(400).json({ error: 'invalid deptId' });
+  const { tokenNumber, action } = req.body || {};
+  const parsedNum = Number(tokenNumber);
+  if (!Number.isInteger(parsedNum) || parsedNum <= 0) {
+    return res.status(400).json({ error: 'invalid tokenNumber' });
+  }
+  if (action !== 'done' && action !== 'skipped') {
+    return res.status(400).json({ error: 'action must be done or skipped' });
+  }
+
+  const t = await Token.findOne({ deptId: dId, tokenNumber: parsedNum });
   if (!t) return res.status(404).json({ error: 'not found' });
 
   if (action === 'done') {
@@ -561,30 +720,67 @@ app.post('/api/dept/:dId/staff/mark', authMiddleware, async (req, res) => {
     t.status = 'done';
     t.servedAt = new Date();
     t.serviceSeconds = serviceSeconds;
-    if (serviceSeconds) await updateAvgService(req.params.dId, serviceSeconds);
+    if (serviceSeconds) await updateAvgService(dId, serviceSeconds);
   } else {
     t.status = 'skipped';
   }
   await t.save();
-  io.to(`dept_${req.params.dId}`).emit('queue-updated');
+  io.to(`dept_${dId}`).emit('queue-updated');
   return res.json({ success: true });
-});
+}));
 
 // ─── Display Board: Public queue (no auth) ────────────────────────────────────
 
-app.get('/api/public/dept/:dId/display', async (req, res) => {
-  const tokens = await Token.find({ deptId: req.params.dId, status: { $in: ['active', 'waiting'] } })
-       .select('tokenNumber status priority assignedCounter')
-       .sort({ status: 1, tokenNumber: 1 })
-       .limit(20);
+app.get('/api/public/dept/:dId/display', asyncHandler(async (req, res) => {
+  if (!isValidId(req.params.dId)) return res.status(400).json({ error: 'invalid deptId' });
   const dept = await Department.findById(req.params.dId).select('name');
-  res.json({ dept, tokens });
+  if (!dept) return res.status(404).json({ error: 'dept not found' });
+
+  const tokens = await Token.find({ deptId: req.params.dId, status: { $in: ['active', 'waiting'] } })
+    .select('tokenNumber status priority assignedCounter')
+    .sort({ status: 1, tokenNumber: 1 })
+    .limit(50)
+    .lean();
+
+  tokens.sort((a, b) => {
+    const so = (STATUS_ORDER[a.status] ?? 9) - (STATUS_ORDER[b.status] ?? 9);
+    if (so !== 0) return so;
+    if (a.status === 'waiting' && b.status === 'waiting') {
+      const po = (PRIORITY_ORDER[a.priority] ?? 9) - (PRIORITY_ORDER[b.priority] ?? 9);
+      if (po !== 0) return po;
+    }
+    return a.tokenNumber - b.tokenNumber;
+  });
+
+  return res.json({ dept, tokens: tokens.slice(0, 20) });
+}));
+
+// ─── 404 & Error Handlers ────────────────────────────────────────────────────
+
+app.use('/api', (req, res) => {
+  res.status(404).json({ error: 'Route not found' });
 });
 
-// ─── Socket.io ────────────────────────────────────────────────────────────────
+app.use((err, req, res, _next) => {
+  if (err && err.type === 'entity.parse.failed') {
+    return res.status(400).json({ error: 'Invalid JSON payload' });
+  }
+  if (err && err.code === 11000) {
+    return res.status(409).json({ error: 'Duplicate record' });
+  }
+  if (err && err.name === 'CastError') {
+    return res.status(400).json({ error: 'Invalid identifier' });
+  }
+  console.error('API error:', err?.message || err);
+  return res.status(500).json({ error: 'server error' });
+});
+
+// ─── Socket.io ───────────────────────────────────────────────────────────────
 
 io.on('connection', (socket) => {
-  socket.on('join-dept', (deptId) => socket.join(`dept_${deptId}`));
+  socket.on('join-dept', (deptId) => {
+    if (isValidId(deptId)) socket.join(`dept_${deptId}`);
+  });
   socket.on('disconnect', () => {});
 });
 

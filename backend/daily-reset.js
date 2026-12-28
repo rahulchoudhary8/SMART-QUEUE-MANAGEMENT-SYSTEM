@@ -11,8 +11,10 @@ require('dotenv').config();
 const mongoose = require('mongoose');
 const Redis    = require('ioredis');
 
-const MONGO     = process.env.MONGO_URI  || 'mongodb://127.0.0.1:27017/hqs_db';
-const REDIS_URL = process.env.REDIS_URL  || 'redis://127.0.0.1:6379';
+const IS_PROD = Boolean(process.env.VERCEL) || process.env.NODE_ENV === 'production';
+const DB_NAME = 'hqs_db';
+const MONGO     = process.env.MONGO_URI || process.env.MONGODB_URI || (IS_PROD ? '' : `mongodb://127.0.0.1:27017/${DB_NAME}`);
+const REDIS_URL = process.env.REDIS_URL || (IS_PROD ? '' : 'redis://127.0.0.1:6379');
 
 const DepartmentSchema = new mongoose.Schema({ avgServiceSeconds: Number });
 const TokenSchema      = new mongoose.Schema({});
@@ -22,8 +24,9 @@ const Token      = mongoose.model('Token',      TokenSchema);
 async function run() {
   console.log(`\n[${new Date().toISOString()}] Starting daily reset...`);
 
-  await mongoose.connect(MONGO, { useNewUrlParser: true, useUnifiedTopology: true });
-  console.log('MongoDB connected.');
+  if (!MONGO) throw new Error('MONGO_URI environment variable is not configured');
+  await mongoose.connect(MONGO, { dbName: DB_NAME });
+  console.log(`MongoDB connected (${mongoose.connection.name}).`);
 
   // Delete all tokens
   const del = await Token.deleteMany({});
@@ -33,20 +36,29 @@ async function run() {
   await Department.updateMany({}, { avgServiceSeconds: 300 });
   console.log('Reset avgServiceSeconds to 300 for all departments.');
 
-  // Reset Redis counters
-  let redis;
-  try {
-    redis = new Redis(REDIS_URL);
-    const keys = await redis.keys('dept:*:counter');
-    if (keys.length) {
-      await redis.del(...keys);
-      console.log(`Cleared ${keys.length} Redis counter(s): ${keys.join(', ')}`);
-    } else {
-      console.log('No Redis counters found (will start from 1 on next booking).');
+  // Reset Redis counters (optional)
+  if (REDIS_URL) {
+    let redis;
+    try {
+      redis = new Redis(REDIS_URL, { enableOfflineQueue: false, maxRetriesPerRequest: 1, connectTimeout: 2000, retryStrategy: () => null });
+      redis.on('error', () => {});
+      await new Promise((resolve, reject) => {
+        if (redis.status === 'ready') return resolve();
+        redis.once('ready', resolve);
+        redis.once('error', reject);
+      });
+      const keys = await redis.keys('dept:*:counter');
+      if (keys.length) {
+        await redis.del(...keys);
+        console.log(`Cleared ${keys.length} Redis counter(s): ${keys.join(', ')}`);
+      } else {
+        console.log('No Redis counters found (will start from 1 on next booking).');
+      }
+      redis.disconnect();
+    } catch (e) {
+      if (redis) redis.disconnect();
+      console.warn('Redis not available:', e.message, '(MongoDB fallback will handle counters)');
     }
-    redis.disconnect();
-  } catch (e) {
-    console.warn('Redis not available:', e.message, '(MongoDB fallback will handle counters)');
   }
 
   console.log(`[${new Date().toISOString()}] Reset complete. All queues start from token 1.\n`);
