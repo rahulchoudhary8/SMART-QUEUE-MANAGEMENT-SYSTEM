@@ -733,26 +733,54 @@ app.post('/api/dept/:dId/staff/mark', authMiddleware, asyncHandler(async (req, r
 
 app.get('/api/public/dept/:dId/display', asyncHandler(async (req, res) => {
   if (!isValidId(req.params.dId)) return res.status(400).json({ error: 'invalid deptId' });
-  const dept = await Department.findById(req.params.dId).select('name');
+  const dept = await Department.findById(req.params.dId)
+    .select('name code counters avgServiceSeconds hospitalId');
   if (!dept) return res.status(404).json({ error: 'dept not found' });
 
-  const tokens = await Token.find({ deptId: req.params.dId, status: { $in: ['active', 'waiting'] } })
-    .select('tokenNumber status priority assignedCounter')
-    .sort({ status: 1, tokenNumber: 1 })
-    .limit(50)
-    .lean();
+  const [hospital, liveTokens, recentTokens, waitingCount, activeCount, doneCount, skippedCount] = await Promise.all([
+    dept.hospitalId ? Hospital.findById(dept.hospitalId).select('name').lean() : null,
+    Token.find({ deptId: req.params.dId, status: { $in: ['active', 'waiting'] } })
+      .select('tokenNumber status priority assignedCounter calledAt')
+      .lean(),
+    Token.find({ deptId: req.params.dId, status: 'done' })
+      .select('tokenNumber priority assignedCounter servedAt calledAt')
+      .sort({ servedAt: -1, calledAt: -1, tokenNumber: -1 })
+      .limit(6)
+      .lean(),
+    Token.countDocuments({ deptId: req.params.dId, status: 'waiting' }),
+    Token.countDocuments({ deptId: req.params.dId, status: 'active' }),
+    Token.countDocuments({ deptId: req.params.dId, status: 'done' }),
+    Token.countDocuments({ deptId: req.params.dId, status: 'skipped' })
+  ]);
 
-  tokens.sort((a, b) => {
-    const so = (STATUS_ORDER[a.status] ?? 9) - (STATUS_ORDER[b.status] ?? 9);
-    if (so !== 0) return so;
-    if (a.status === 'waiting' && b.status === 'waiting') {
-      const po = (PRIORITY_ORDER[a.priority] ?? 9) - (PRIORITY_ORDER[b.priority] ?? 9);
-      if (po !== 0) return po;
+  const active = liveTokens
+    .filter(t => t.status === 'active')
+    .sort((a, b) => new Date(b.calledAt || 0) - new Date(a.calledAt || 0));
+
+  const waiting = liveTokens
+    .filter(t => t.status === 'waiting')
+    .sort((a, b) => (PRIORITY_ORDER[a.priority] - PRIORITY_ORDER[b.priority]) || a.tokenNumber - b.tokenNumber);
+
+  const tokens = active.concat(waiting).slice(0, 20);
+  const avgServiceSeconds = dept.avgServiceSeconds || 300;
+  const nextEtaMinutes = waitingCount > 0 ? Math.ceil(estimateWait(dept, 1) / 60) : 0;
+
+  return res.json({
+    dept,
+    hospital,
+    tokens,
+    active,
+    waiting: waiting.slice(0, 12),
+    recent: recentTokens,
+    stats: {
+      waitingCount,
+      activeCount,
+      doneCount,
+      skippedCount,
+      avgServiceSeconds,
+      nextEtaMinutes
     }
-    return a.tokenNumber - b.tokenNumber;
   });
-
-  return res.json({ dept, tokens: tokens.slice(0, 20) });
 }));
 
 // ─── 404 & Error Handlers ────────────────────────────────────────────────────
