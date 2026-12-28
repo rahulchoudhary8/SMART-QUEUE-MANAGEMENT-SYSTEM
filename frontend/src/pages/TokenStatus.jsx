@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import axios from 'axios';
 import { useSearchParams } from 'react-router-dom';
 
@@ -19,41 +19,120 @@ const statusLabel = {
 };
 
 export default function TokenStatus() {
-  const [params]      = useSearchParams();
+  const [params]                      = useSearchParams();
+  const [hospitals, setHospitals]     = useState([]);
+  const [depts, setDepts]             = useState([]);
+  const [hospitalId, setHospitalId]   = useState('');
   const [tokenNumber, setTokenNumber] = useState(params.get('tokenNumber') || '');
   const [deptId, setDeptId]           = useState(params.get('deptId') || '');
   const [result, setResult]           = useState(null);
   const [loading, setLoading]         = useState(false);
+  const [loadingDepts, setLoadingDepts] = useState(false);
   const [error, setError]             = useState('');
   const [lastFetched, setLastFetched] = useState(null);
+  const lastQueryRef                  = useRef({ tokenNumber: '', deptId: '' });
 
-  // Auto-fetch if query params are present
+  // Load hospitals & departments on mount, matching ?deptId= if present
   useEffect(() => {
-    if (params.get('tokenNumber') && params.get('deptId')) {
-      fetchStatus(params.get('tokenNumber'), params.get('deptId'));
+    const initialTokenNumber = params.get('tokenNumber') || '';
+    const initialDeptId      = params.get('deptId') || '';
+
+    async function loadInitial() {
+      setLoadingDepts(true);
+      try {
+        const hRes = await axios.get(`${api}/api/public/hospitals`);
+        const list = hRes.data || [];
+        setHospitals(list);
+
+        if (list.length > 0) {
+          let matchedHospitalId = list[0]._id;
+          let matchedDepts = [];
+
+          if (initialDeptId) {
+            const deptResults = await Promise.all(
+              list.map(h =>
+                axios.get(`${api}/api/public/hospitals/${h._id}/departments`)
+                  .then(r => ({ hospitalId: h._id, depts: r.data || [] }))
+                  .catch(() => ({ hospitalId: h._id, depts: [] }))
+              )
+            );
+            const match = deptResults.find(dr => dr.depts.some(d => d._id === initialDeptId));
+            if (match) {
+              matchedHospitalId = match.hospitalId;
+              matchedDepts = match.depts;
+            } else {
+              matchedDepts = deptResults[0]?.depts || [];
+            }
+          } else {
+            const dRes = await axios.get(`${api}/api/public/hospitals/${matchedHospitalId}/departments`);
+            matchedDepts = dRes.data || [];
+          }
+
+          setHospitalId(matchedHospitalId);
+          setDepts(matchedDepts);
+        }
+      } catch {
+        setError('Could not load departments. Please try again.');
+      } finally {
+        setLoadingDepts(false);
+      }
+    }
+
+    loadInitial();
+
+    if (initialTokenNumber && initialDeptId) {
+      fetchStatus(initialTokenNumber, initialDeptId);
     }
   }, []);
+
+  async function handleHospitalChange(newHospitalId) {
+    setHospitalId(newHospitalId);
+    setDeptId('');
+    setDepts([]);
+    setResult(null);
+    setError('');
+    if (!newHospitalId) return;
+
+    setLoadingDepts(true);
+    try {
+      const r = await axios.get(`${api}/api/public/hospitals/${newHospitalId}/departments`);
+      setDepts(r.data || []);
+    } catch {
+      setError('Could not load departments. Please try again.');
+    } finally {
+      setLoadingDepts(false);
+    }
+  }
 
   // Auto-refresh every 30s if token is waiting or active
   useEffect(() => {
     if (!result || (result.status !== 'waiting' && result.status !== 'active')) return;
-    const id = setInterval(() => fetchStatus(tokenNumber, deptId), 30000);
+    const id = setInterval(() => {
+      const { tokenNumber: tn, deptId: di } = lastQueryRef.current;
+      if (tn && di) fetchStatus(tn, di);
+    }, 30000);
     return () => clearInterval(id);
   }, [result]);
 
   async function fetchStatus(tn, di) {
-    if (!tn || !di) { setError('Please enter token number and department ID.'); return; }
+    if (!tn || !di) { setError('Please enter token number and select a department.'); return; }
     setLoading(true); setError('');
     try {
       const res = await axios.get(`${api}/api/token/status`, { params: { tokenNumber: tn, deptId: di } });
+      lastQueryRef.current = { tokenNumber: tn, deptId: di };
       setResult(res.data);
       setLastFetched(new Date());
     } catch {
-      setError('Token not found. Please check your token number.');
+      setError('Token not found. Please check your token number and department.');
       setResult(null);
     } finally {
       setLoading(false);
     }
+  }
+
+  function handleSubmit(e) {
+    e.preventDefault();
+    fetchStatus(tokenNumber, deptId);
   }
 
   return (
@@ -68,7 +147,7 @@ export default function TokenStatus() {
           <h1 className="text-2xl font-bold text-primary mb-1">🔍 Check Token Status</h1>
           <p className="text-sm text-gray-500 mb-5">Enter your token details to see your live position in queue.</p>
 
-          <div className="space-y-3">
+          <form onSubmit={handleSubmit} className="space-y-3">
             <div>
               <label className="text-sm text-gray-600 block mb-1">Token Number</label>
               <input
@@ -79,25 +158,47 @@ export default function TokenStatus() {
                 type="number"
               />
             </div>
+
+            {hospitals.length > 1 && (
+              <div>
+                <label className="text-sm text-gray-600 block mb-1">Hospital</label>
+                <select
+                  className="w-full border rounded-lg p-3 text-gray-800 focus:ring-2 focus:ring-primary outline-none"
+                  value={hospitalId}
+                  onChange={e => handleHospitalChange(e.target.value)}
+                >
+                  <option value="">— Select hospital —</option>
+                  {hospitals.map(h => <option key={h._id} value={h._id}>{h.name}</option>)}
+                </select>
+              </div>
+            )}
+
             <div>
-              <label className="text-sm text-gray-600 block mb-1">Department ID</label>
-              <input
-                className="w-full border rounded-lg p-3 text-sm font-mono focus:ring-2 focus:ring-primary outline-none"
-                placeholder="Paste deptId from your token slip"
+              <label className="text-sm text-gray-600 block mb-1">Department</label>
+              <select
+                className="w-full border rounded-lg p-3 text-gray-800 focus:ring-2 focus:ring-primary outline-none disabled:bg-gray-50 disabled:text-gray-400"
                 value={deptId}
                 onChange={e => setDeptId(e.target.value)}
-              />
-              <p className="text-xs text-gray-400 mt-1">This is auto-filled when you scan the QR code on your token slip.</p>
+                disabled={loadingDepts || !depts.length}
+              >
+                <option value="">
+                  {loadingDepts ? 'Loading departments…' : depts.length ? '— Select department —' : 'No departments available'}
+                </option>
+                {depts.map(d => (
+                  <option key={d._id} value={d._id}>{d.name}</option>
+                ))}
+              </select>
+              <p className="text-xs text-gray-400 mt-1">This is auto-selected when you scan the QR code on your token slip.</p>
             </div>
 
             {error && <p className="text-red-600 text-sm">{error}</p>}
 
             <button
-              onClick={() => fetchStatus(tokenNumber, deptId)}
+              type="submit"
               disabled={loading}
               className="w-full bg-primary text-white py-3 rounded-lg font-medium disabled:opacity-60"
             >{loading ? 'Checking…' : 'Check Status'}</button>
-          </div>
+          </form>
 
           {result && (
             <div className="mt-6 space-y-4">

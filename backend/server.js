@@ -21,10 +21,15 @@ const MONGO  = process.env.MONGO_URI   || 'mongodb://127.0.0.1:27017/hqs_db';
 const SECRET = process.env.JWT_SECRET  || 'devsecret';
 const REDIS_URL = process.env.REDIS_URL || 'redis://127.0.0.1:6379';
 
-// Twilio (optional — only active when env vars set)
-const twilioClient = (process.env.TWILIO_ACCOUNT_SID && process.env.TWILIO_AUTH_TOKEN)
-  ? twilio(process.env.TWILIO_ACCOUNT_SID, process.env.TWILIO_AUTH_TOKEN)
-  : null;
+// Twilio (optional — only active when valid env vars set)
+let twilioClient = null;
+if (process.env.TWILIO_ACCOUNT_SID && process.env.TWILIO_AUTH_TOKEN) {
+  try {
+    twilioClient = twilio(process.env.TWILIO_ACCOUNT_SID, process.env.TWILIO_AUTH_TOKEN);
+  } catch (e) {
+    console.warn('Twilio disabled (invalid config):', e.message);
+  }
+}
 
 mongoose.connect(MONGO, { useNewUrlParser: true, useUnifiedTopology: true })
   .then(() => console.log('MongoDB connected'))
@@ -32,8 +37,21 @@ mongoose.connect(MONGO, { useNewUrlParser: true, useUnifiedTopology: true })
 
 let redis;
 try {
-  redis = new Redis(REDIS_URL);
-  redis.on('error', e => console.warn('Redis warn:', e.message));
+  redis = new Redis(REDIS_URL, {
+    enableOfflineQueue: false,
+    maxRetriesPerRequest: 1,
+    retryStrategy(times) {
+      if (times > 3) return null;
+      return Math.min(times * 500, 2000);
+    }
+  });
+  let redisWarned = false;
+  redis.on('error', e => {
+    if (!redisWarned) {
+      console.warn('Redis unavailable, falling back to Mongo counters:', e.message);
+      redisWarned = true;
+    }
+  });
 } catch (e) {
   console.warn('Redis unavailable, fallback to Mongo counters');
   redis = null;
@@ -120,8 +138,12 @@ function adminOnly(req, res, next) {
 }
 
 async function getNextTokenNumber(deptId) {
-  if (redis) {
-    return await redis.incr(`dept:${deptId}:counter`);
+  if (redis && redis.status === 'ready') {
+    try {
+      return await redis.incr(`dept:${deptId}:counter`);
+    } catch (e) {
+      console.warn('Redis incr failed, using Mongo fallback:', e.message);
+    }
   }
   const last = await Token.findOne({ deptId }).sort({ tokenNumber: -1 });
   return (last?.tokenNumber || 0) + 1;
@@ -283,7 +305,7 @@ app.post('/api/admin/dept/:dId/reset', authMiddleware, adminOnly, async (req, re
   const { dId } = req.params;
   try {
     const result = await Token.deleteMany({ deptId: dId });
-    if (redis) await redis.set(`dept:${dId}:counter`, 0);
+    if (redis && redis.status === 'ready') await redis.set(`dept:${dId}:counter`, 0);
     await Department.findByIdAndUpdate(dId, { avgServiceSeconds: 300 });
     io.to(`dept_${dId}`).emit('queue-updated');
     res.json({ success: true, deletedTokens: result.deletedCount });
@@ -298,7 +320,7 @@ app.post('/api/admin/hospital/:hId/reset-all', authMiddleware, adminOnly, async 
   try {
     const depts = await Department.find({ hospitalId: hId });
     const result = await Token.deleteMany({ hospitalId: hId });
-    if (redis) {
+    if (redis && redis.status === 'ready') {
       for (const d of depts) {
         await redis.set(`dept:${d._id}:counter`, 0);
         io.to(`dept_${d._id}`).emit('queue-updated');
@@ -373,24 +395,30 @@ app.post('/api/hospital/:hId/dept/:dId/token', async (req, res) => {
 app.get('/api/token/status', async (req, res) => {
   const { tokenNumber, deptId } = req.query;
   if (!tokenNumber || !deptId) return res.status(400).json({ error: 'tokenNumber and deptId required' });
+  if (!mongoose.Types.ObjectId.isValid(deptId)) return res.status(400).json({ error: 'invalid deptId' });
 
-  const token = await Token.findOne({ tokenNumber: parseInt(tokenNumber), deptId });
-  if (!token) return res.status(404).json({ error: 'token not found' });
+  try {
+    const token = await Token.findOne({ tokenNumber: parseInt(tokenNumber), deptId });
+    if (!token) return res.status(404).json({ error: 'token not found' });
 
-  const dept = await Department.findById(deptId);
-  const ahead = await Token.countDocuments({ deptId, tokenNumber: { $lt: token.tokenNumber }, status: 'waiting' });
-  const etaSeconds = token.status === 'waiting' ? await estimateWait(dept, ahead + 1) : 0;
+    const dept = await Department.findById(deptId);
+    const ahead = await Token.countDocuments({ deptId, tokenNumber: { $lt: token.tokenNumber }, status: 'waiting' });
+    const etaSeconds = token.status === 'waiting' ? await estimateWait(dept, ahead + 1) : 0;
 
-  res.json({
-    tokenNumber: token.tokenNumber,
-    patientName: token.patientName,
-    status: token.status,
-    priority: token.priority,
-    positionAhead: ahead,
-    etaMinutes: Math.ceil(etaSeconds / 60),
-    assignedCounter: token.assignedCounter,
-    deptName: dept?.name
-  });
+    res.json({
+      tokenNumber: token.tokenNumber,
+      patientName: token.patientName,
+      status: token.status,
+      priority: token.priority,
+      positionAhead: ahead,
+      etaMinutes: Math.ceil(etaSeconds / 60),
+      assignedCounter: token.assignedCounter,
+      deptName: dept?.name
+    });
+  } catch (err) {
+    console.error('Token status error', err);
+    res.status(500).json({ error: 'server error' });
+  }
 });
 
 // ─── Staff: Queue ─────────────────────────────────────────────────────────────
